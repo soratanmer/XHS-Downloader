@@ -191,6 +191,7 @@ class XHS:
         self.explore = Explore()
         self.convert = Converter()
         self.downloader = Download(self.manager)
+        self.downloader.mapping = self.mapping
         self.id_recorder = IDRecorder(self.manager)
         self.data_recorder = DataRecorder(self.manager)
         self.note_generator = NoteGenerator(self.manager.note_format)
@@ -229,7 +230,7 @@ class XHS:
         count: SimpleNamespace,
     ):
         nickname = (
-            f"{container['作者ID']}_{self.CLEANER.filter_name(container['作者昵称'])}"
+            f"{self.CLEANER.filter_name(container['作者昵称'])}_{container['作者ID']}"
         )
         filename = self.__naming_rules(container)
         path = self.downloader.generate_path(nickname, filename)

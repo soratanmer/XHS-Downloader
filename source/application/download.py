@@ -7,6 +7,8 @@ from httpx import HTTPError
 
 from ..expansion import CacheError
 
+from .motion_photo import MotionPhoto, _VIDEO_EXTENSIONS
+
 # from ..module import WARNING
 from ..module import (
     ERROR,
@@ -23,6 +25,7 @@ if TYPE_CHECKING:
     from httpx import AsyncClient
 
     from ..module import Manager
+    from ..module.mapping import Mapping
 
 __all__ = ["Download"]
 
@@ -67,6 +70,9 @@ class Download:
         self.live_download = manager.live_download
         self.author_archive = manager.author_archive
         self.write_mtime = manager.write_mtime
+        self.mapping: "Mapping | None" = None
+        self._image_paths: list[str] = []
+        self._live_paths: list[str] = []
 
     async def run(
         self,
@@ -97,6 +103,8 @@ class Download:
             )
         else:
             raise ValueError
+        self._image_paths.clear()
+        self._live_paths.clear()
         tasks = [
             self.__download(
                 url,
@@ -108,10 +116,20 @@ class Download:
             for url, name, format_ in tasks
         ]
         tasks = await gather(*tasks)
+        if self.live_download:
+            self.__scan_pending_merge(path)
+            merged = await self.__merge_motion_photos(path, mtime)
+            if merged:
+                logging(
+                    self.print,
+                    _("已合成 {0} 个 Motion Photo 文件").format(merged),
+                )
         return tasks
 
     def generate_path(self, nickname: str, filename: str):
         if self.author_archive:
+            if self.mapping:
+                self.mapping.migrate_folder(nickname)
             folder = self.folder.joinpath(nickname)
             folder.mkdir(exist_ok=True)
         else:
@@ -152,25 +170,46 @@ class Download:
             if index and i not in index:
                 continue
             file = f"{name}_{i}"
-            if not any(
+            img_exists = any(
                 self.__check_exists_path(
                     path,
                     f"{file}.{s}",
                 )
                 for s in self.image_format_list
-            ):
+            )
+            if not img_exists:
                 tasks.append([j[0], file, self.image_format])
-            if (
+            live_exists = (
                 not self.live_download
                 or not j[1]
-                or self.__check_exists_path(
-                    path,
-                    f"{file}.{self.live_format}",
+                or any(
+                    path.joinpath(f"{file}{ext}").exists()
+                    for ext in _VIDEO_EXTENSIONS
                 )
-            ):
-                continue
-            tasks.append([j[1], file, self.live_format])
+            )
+            if not live_exists:
+                tasks.append([j[1], file, self.live_format])
         return tasks
+
+    def __scan_pending_merge(self, path: Path) -> None:
+        image_exts = {f".{e}" for e in self.image_format_list}
+        images: dict[str, Path] = {}
+        videos: dict[str, Path] = {}
+        for f in path.iterdir():
+            if not f.is_file():
+                continue
+            ext = f.suffix.lower()
+            stem = f.stem
+            if ext == ".jpg" and stem.endswith(".mp"):
+                continue
+            if ext in image_exts:
+                images[stem] = f
+            elif ext in _VIDEO_EXTENSIONS:
+                videos[stem] = f
+        for stem, img_path in images.items():
+            if stem in videos:
+                self._image_paths.append(str(img_path))
+                self._live_paths.append(str(videos[stem]))
 
     def __check_exists_glob(
         self,
@@ -243,6 +282,7 @@ class Download:
                     mtime,
                     self.write_mtime,
                 )
+                self.__track_file(real, format_)
                 # self.__create_progress(bar, None)
                 logging(self.print, _("文件 {0} 下载成功").format(real.name))
                 return True
@@ -264,6 +304,45 @@ class Download:
                     ERROR,
                 )
                 return False
+
+    def __track_file(self, path: Path, format_: str) -> None:
+        if self.live_download:
+            if format_ in self.image_format_list:
+                self._image_paths.append(str(path))
+            elif format_ == self.live_format:
+                self._live_paths.append(str(path))
+
+    async def __merge_motion_photos(
+        self,
+        path: Path,
+        mtime: int,
+    ) -> int:
+        if not self._image_paths or not self._live_paths:
+            return 0
+        live_map = {}
+        for live in self._live_paths:
+            live_map[Path(live).stem] = Path(live)
+        merged = 0
+        for img in self._image_paths:
+            img_path = Path(img)
+            if (live_path := live_map.get(img_path.stem)) and live_path.exists():
+                output = img_path.with_suffix(".mp.jpg")
+                try:
+                    await MotionPhoto.merge(img_path, live_path, output)
+                    if self.write_mtime and mtime:
+                        self.manager.update_mtime(output, mtime)
+                    self.manager.delete(img_path)
+                    self.manager.delete(live_path)
+                    merged += 1
+                except Exception as error:
+                    logging(
+                        self.print,
+                        _("Motion Photo 合成失败：{0}，错误信息：{1}").format(
+                            img_path.name, repr(error)
+                        ),
+                        ERROR,
+                    )
+        return merged
 
     @staticmethod
     def __create_progress(

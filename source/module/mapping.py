@@ -43,13 +43,46 @@ class Mapping:
     async def has_mapping(self, id_: str) -> str:
         return d[0] if (d := await self.database.select(id_)) else ""
 
+    def migrate_folder(self, alias: str) -> None:
+        if not self.switch:
+            return
+        if "_" in alias:
+            nickname, id_ = alias.rsplit("_", 1)
+        else:
+            nickname, id_ = alias, ""
+        if not nickname:
+            return
+        target = self.root.joinpath(alias)
+        if target.is_dir():
+            return
+        for old in self.root.iterdir():
+            if not old.is_dir() or old == target:
+                continue
+            if old.name == nickname or (id_ and old.name.endswith(f"_{id_}")):
+                if self.__rename(old, target, _("文件夹")):
+                    logging(
+                        self.print,
+                        _("文件夹 {old_folder} 已重命名为 {new_folder}").format(
+                            old_folder=old.name, new_folder=target.name
+                        ),
+                    )
+                else:
+                    logging(
+                        self.print,
+                        _("文件夹 {old_folder} 重命名失败").format(
+                            old_folder=old.name,
+                        ),
+                        ERROR,
+                    )
+                return
+
     def __check_file(
         self,
         id_: str,
         alias: str,
         old_alias: str,
     ):
-        if not (old_folder := self.root.joinpath(f"{id_}_{old_alias}")).is_dir():
+        if not (old_folder := self.root.joinpath(f"{old_alias}_{id_}")).is_dir():
             logging(
                 self.print,
                 _("{old_folder} 文件夹不存在，跳过处理").format(
@@ -74,7 +107,7 @@ class Mapping:
         id_: str,
         alias: str,
     ):
-        new_folder = self.root.joinpath(f"{id_}_{alias}")
+        new_folder = self.root.joinpath(f"{alias}_{id_}")
         self.__rename(
             old_folder,
             new_folder,
@@ -115,7 +148,7 @@ class Mapping:
         alias: str,
         old_alias: str,
     ):
-        root = self.root.joinpath(f"{id_}_{alias}")
+        root = self.root.joinpath(f"{alias}_{id_}")
         item_list = root.iterdir()
         if self.folder_mode:
             for f in item_list:
