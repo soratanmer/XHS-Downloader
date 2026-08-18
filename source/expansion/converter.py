@@ -1,7 +1,10 @@
 from typing import Union
 from re import compile
+from logging import getLogger
 from lxml.etree import HTML
-from yaml import safe_load
+from yaml import safe_load, YAMLError
+
+logger = getLogger("XHS-Downloader")
 
 __all__ = ["Converter"]
 
@@ -22,19 +25,49 @@ class Converter:
     )
 
     def run(self, content: str) -> dict:
-        return self._filter_object(self._convert_object(self._extract_object(content)))
+        script = self._extract_object(content)
+        if not script:
+            if not content:
+                logger.debug("HTML 内容为空，无法提取数据")
+            else:
+                logger.debug(
+                    "未在 HTML 中找到 window.__INITIAL_STATE__ 脚本标签，"
+                    "可能页面结构已变化或返回了验证页面"
+                )
+            return {}
+        data = self._convert_object(script)
+        if not data:
+            logger.debug(
+                "window.__INITIAL_STATE__ 脚本内容解析失败，可能数据格式已变化"
+            )
+            return {}
+        result = self._filter_object(data)
+        if not result:
+            logger.debug(
+                "已解析 __INITIAL_STATE__，但未找到作品数据路径 "
+                "(尝试过 PC 端和手机端路径)，可能页面结构已变化"
+            )
+        return result
 
     def _extract_object(self, html: str) -> str:
         if not html:
             return ""
-        html_tree = HTML(html)
+        try:
+            html_tree = HTML(html)
+        except Exception as e:
+            logger.debug("HTML 解析异常: %s", repr(e))
+            return ""
         scripts = html_tree.xpath(self.INITIAL_STATE)
         return self.get_script(scripts)
 
     @classmethod
     def _convert_object(cls, text: str) -> dict:
         cleaned = cls.YAML_ILLEGAL.sub("", text.lstrip("window.__INITIAL_STATE__="))
-        return safe_load(cleaned)
+        try:
+            return safe_load(cleaned) or {}
+        except YAMLError as e:
+            logger.debug("__INITIAL_STATE__ 数据解析失败 (YAML): %s", repr(e))
+            return {}
 
     @classmethod
     def _filter_object(cls, data: dict) -> dict:

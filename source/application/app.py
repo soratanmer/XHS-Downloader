@@ -258,7 +258,14 @@ class XHS:
                 else:
                     count.fail += 1
         elif not u:
-            self.logging(_("提取作品文件下载地址失败"), ERROR)
+            self.logging(
+                _("提取作品文件下载地址失败：作品类型为 '{0}'，")
+                + _("但未提取到任何下载链接，")
+                + _("可能原因：作品已被删除、需要登录访问、或链接格式已变化").format(
+                    container["作品类型"]
+                ),
+                ERROR,
+            )
             count.fail += 1
         await self.note_generator.save_note_info(container, path, filename)
         await self.save_data(container)
@@ -377,10 +384,17 @@ class XHS:
         urls = []
         for i in url.split():
             if u := self.SHORT.search(i):
-                i = await self.html.request_url(
-                    u.group(),
+                short_link = u.group()
+                resolved = await self.html.request_url(
+                    short_link,
                     False,
                 )
+                if not resolved:
+                    self.logging(
+                        _("短链 {0} 解析失败，可能链接已过期或无效").format(short_link),
+                        WARNING,
+                    )
+                i = resolved
             if u := self.SHARE_XHS.search(i):
                 urls.append(u.group())
             elif u := self.SHARE_RN.search(i):
@@ -428,9 +442,22 @@ class XHS:
             cookie=cookie,
             proxy=proxy,
         )
+        if not html:
+            self.logging(
+                _("{0} 获取数据失败：HTTP 请求返回为空，")
+                + _("可能原因：网络异常、Cookie 失效、请求被拦截或作品已删除").format(
+                    id_
+                ),
+                ERROR,
+            )
+            count.fail += 1
+            return id_, {}
         namespace = self.__generate_data_object(html)
         if not namespace:
-            self.logging(_("{0} 获取数据失败").format(id_), ERROR)
+            self.logging(
+                _("{0} 获取数据失败：HTML 解析后未提取到有效作品数据").format(id_),
+                ERROR,
+            )
             count.fail += 1
             return id_, {}
         return id_, namespace
@@ -443,7 +470,20 @@ class XHS:
     ):
         data = self.explore.run(namespace)
         if not data:
-            self.logging(_("{0} 提取数据失败").format(id_), ERROR)
+            has_note_id = bool(namespace.safe_extract("noteId"))
+            has_user = bool(namespace.safe_extract("user"))
+            if not has_note_id and not has_user:
+                reason = _(
+                    "数据中缺少作品ID和作者信息，可能页面内容不完整或不是作品页面"
+                )
+            elif not has_note_id:
+                reason = _("数据中缺少作品ID (noteId)，可能页面结构已变化")
+            else:
+                reason = _("提取的作品字段全部为空，可能数据结构已变化")
+            self.logging(
+                _("{0} 提取数据失败：{1}").format(id_, reason),
+                ERROR,
+            )
             count.fail += 1
             return {}
         return data
@@ -495,36 +535,45 @@ class XHS:
             skip=0,
         ),
     ):
-        id_, namespace = await self._get_html_data(
-            url,
-            data,
-            cookie,
-            proxy,
-            count,
-        )
-        if not isinstance(namespace, Namespace):
-            return namespace
-        if not (
-            data := self._extract_data(
-                namespace,
-                id_,
+        try:
+            id_, namespace = await self._get_html_data(
+                url,
+                data,
+                cookie,
+                proxy,
                 count,
             )
-        ):
+            if not isinstance(namespace, Namespace):
+                return namespace
+            if not (
+                data := self._extract_data(
+                    namespace,
+                    id_,
+                    count,
+                )
+            ):
+                return data
+            data = await self._deal_download_tasks(
+                data
+                | {
+                    "作品链接": url,
+                },
+                namespace,
+                id_,
+                download,
+                index,
+                count,
+            )
+            self.logging(_("作品处理完成：{0}").format(id_))
             return data
-        data = await self._deal_download_tasks(
-            data
-            | {
-                "作品链接": url,
-            },
-            namespace,
-            id_,
-            download,
-            index,
-            count,
-        )
-        self.logging(_("作品处理完成：{0}").format(id_))
-        return data
+        except Exception as e:
+            id_ = self.__extract_link_id(url)
+            self.logging(
+                _("处理作品 {0} 时发生未预期的异常：{1}").format(id_, repr(e)),
+                ERROR,
+            )
+            count.fail += 1
+            return {}
 
     async def deal_script_tasks(
         self,
@@ -581,7 +630,19 @@ class XHS:
         return link.path.split("/")[-1]
 
     def __generate_data_object(self, html: str) -> Namespace:
+        if not html:
+            self.logging(
+                _("获取到的 HTML 内容为空，可能请求被拦截或页面已失效"),
+                ERROR,
+            )
+            return Namespace({})
         data = self.convert.run(html)
+        if not data:
+            self.logging(
+                _("HTML 数据解析失败，未提取到作品信息，")
+                + _("可能页面结构已变化或返回了验证页面(如滑块验证)"),
+                ERROR,
+            )
         return Namespace(data)
 
     def __naming_rules(self, data: dict) -> str:
